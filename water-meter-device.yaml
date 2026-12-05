@@ -1,0 +1,51 @@
+# ESPHome water meter — device-wide settings. Include once per device,
+# alongside one water-meter.yaml per sensor. See README.md.
+#
+# Goal: counting never stops because the network or Home Assistant is away.
+# - Pulses are counted on the device; totals are persisted to flash.
+# - ESPHome's default "reboot after 15 min without Wi-Fi/API" is replaced by a
+#   gentler self-heal: reboot only after a long outage *and* while no water
+#   has flowed recently, flushing totals to flash first. Firmware hangs are
+#   still caught by the ESP32 task watchdog.
+
+defaults:
+  offline_reboot_after_min: "60"   # minutes without a Home Assistant connection
+  offline_reboot_idle_min: "10"    # ...and no pulse on any meter for this long
+
+wifi:
+  reboot_timeout: 0s
+
+api:
+  reboot_timeout: 0s
+
+# Persisted values are written at most this often while they change (flash
+# wear vs. what a sudden power cut can lose). Totals are also flushed at the
+# end of every draw and before a deliberate reboot.
+preferences:
+  flash_write_interval: 1min
+
+globals:
+  - id: water_meter_last_pulse_ms
+    type: uint32_t
+    initial_value: "0"
+  - id: water_meter_offline_min
+    type: uint32_t
+    initial_value: "0"
+
+interval:
+  - interval: 1min
+    then:
+      - lambda: |-
+          if (api::global_api_server != nullptr && api::global_api_server->is_connected()) {
+            id(water_meter_offline_min) = 0;
+            return;
+          }
+          id(water_meter_offline_min) += 1;
+          if (id(water_meter_offline_min) < ${offline_reboot_after_min})
+            return;
+          const uint32_t idle_ms = millis() - id(water_meter_last_pulse_ms);
+          if (id(water_meter_last_pulse_ms) != 0 && idle_ms < ${offline_reboot_idle_min} * 60000UL)
+            return;
+          ESP_LOGW("water", "No Home Assistant connection for %u min and no recent flow; rebooting to recover",
+                   (unsigned) id(water_meter_offline_min));
+          App.safe_reboot();  // runs shutdown hooks, which flush preferences

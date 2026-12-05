@@ -1,0 +1,299 @@
+# ESPHome water meter — one instance per flow sensor.
+#
+# Include once per meter (with different vars), together with
+# water-meter-device.yaml (once per device). See README.md.
+#
+# Required vars:
+#   meter_id   unique C++-safe id prefix, e.g. kitchen_cold
+#   meter_pin  GPIO the sensor's signal wire is connected to
+#   device_id  id of an esphome.devices entry (sub-device in Home Assistant)
+
+defaults:
+  # Used on first boot (until a calibration is stored).
+  default_pulses_per_liter: "660.0"
+  # No pulse for this long => flow rate 0. Also the lowest measurable flow:
+  # one pulse per flow_timeout (e.g. 2 s at 51 pulses/L ~= 0.6 L/min).
+  flow_timeout: "2s"
+  # How often the flow rate is sent while it changes (only while water runs).
+  flow_publish_interval: "500ms"
+  # No pulse for this long => the current draw is over.
+  draw_end_timeout_ms: "10000"
+  # Draws with fewer pulses (noise, a drip) do not replace the last draw.
+  min_draw_pulses: "5"
+  # Ignore pulses shorter than this (debounce). Must stay well below half the
+  # pulse period at maximum flow.
+  pulse_filter: "1ms"
+
+globals:
+  # Lifetime volume in litres, persisted. Each batch of pulses is converted
+  # with the calibration valid at that moment, so the total only ever grows.
+  - id: ${meter_id}_total_liters
+    type: double
+    restore_value: true
+    initial_value: "0.0"
+  # Lifetime raw pulses, persisted (diagnostics / manual recalculation).
+  - id: ${meter_id}_total_pulses
+    type: uint64_t
+    restore_value: true
+    initial_value: "0"
+  - id: ${meter_id}_pulses_per_liter
+    type: float
+    restore_value: true
+    initial_value: ${default_pulses_per_liter}
+  # The last completed draw, persisted so it can be corrected after a reboot.
+  - id: ${meter_id}_last_draw_pulses
+    type: uint32_t
+    restore_value: true
+    initial_value: "0"
+  - id: ${meter_id}_last_draw_ms
+    type: uint32_t
+    restore_value: true
+    initial_value: "0"
+  # Runtime state.
+  - id: ${meter_id}_seen_pulses
+    type: uint32_t
+    initial_value: "0"
+  - id: ${meter_id}_in_draw
+    type: bool
+    initial_value: "false"
+  - id: ${meter_id}_draw_pulses
+    type: uint32_t
+    initial_value: "0"
+  - id: ${meter_id}_draw_start_ms
+    type: uint32_t
+    initial_value: "0"
+  - id: ${meter_id}_last_pulse_ms
+    type: uint32_t
+    initial_value: "0"
+
+script:
+  - id: ${meter_id}_publish_last_draw
+    then:
+      - lambda: |-
+          const uint32_t pulses = id(${meter_id}_last_draw_pulses);
+          const float ppl = id(${meter_id}_pulses_per_liter);
+          if (pulses == 0 || ppl <= 0.0f)
+            return;
+          const float liters = pulses / ppl;
+          id(${meter_id}_last_draw_volume).publish_state(liters);
+          id(${meter_id}_last_draw_pulses_sensor).publish_state(pulses);
+          const uint32_t ms = id(${meter_id}_last_draw_ms);
+          if (ms > 0)
+            id(${meter_id}_last_draw_flow).publish_state(liters / (ms / 60000.0f));
+
+esphome:
+  on_boot:
+    priority: -100
+    then:
+      - lambda: |-
+          id(${meter_id}_ppl_number).publish_state(id(${meter_id}_pulses_per_liter));
+          id(${meter_id}_total).update();
+      - script.execute: ${meter_id}_publish_last_draw
+
+interval:
+  # End-of-draw detection.
+  - interval: 500ms
+    then:
+      - lambda: |-
+          if (!id(${meter_id}_in_draw))
+            return;
+          if (millis() - id(${meter_id}_last_pulse_ms) < ${draw_end_timeout_ms})
+            return;
+          id(${meter_id}_in_draw) = false;
+          id(${meter_id}_total).update();
+          global_preferences->sync();  // persist the total now that water has stopped
+          if (id(${meter_id}_draw_pulses) < ${min_draw_pulses})
+            return;
+          id(${meter_id}_last_draw_pulses) = id(${meter_id}_draw_pulses);
+          id(${meter_id}_last_draw_ms) = id(${meter_id}_last_pulse_ms) - id(${meter_id}_draw_start_ms);
+          id(${meter_id}_publish_last_draw).execute();
+          global_preferences->sync();
+          ESP_LOGI("water", "${meter_id}: draw ended, %u pulses (%.2f L) in %.1f s",
+                   (unsigned) id(${meter_id}_last_draw_pulses),
+                   id(${meter_id}_last_draw_pulses) / id(${meter_id}_pulses_per_liter),
+                   id(${meter_id}_last_draw_ms) / 1000.0f);
+
+number:
+  # Calibration in one step: draw a known volume (e.g. fill a bucket), stop
+  # the water, then enter the real volume here. The device derives
+  # pulses-per-litre from that draw's pulse count. Past totals are unchanged.
+  - platform: template
+    name: Correct Last Draw
+    id: ${meter_id}_correct_last_draw
+    device_id: ${device_id}
+    icon: mdi:cup-water
+    unit_of_measurement: L
+    mode: box
+    min_value: 0.01
+    max_value: 1000
+    step: 0.01
+    optimistic: false
+    update_interval: never
+    lambda: "return NAN;"
+    set_action:
+      - lambda: |-
+          if (id(${meter_id}_in_draw)) {
+            ESP_LOGW("water", "${meter_id}: water is still running; wait for the draw to end before correcting");
+            return;
+          }
+          const uint32_t pulses = id(${meter_id}_last_draw_pulses);
+          if (pulses == 0 || x <= 0.0f) {
+            ESP_LOGW("water", "${meter_id}: no completed draw to correct");
+            return;
+          }
+          id(${meter_id}_pulses_per_liter) = pulses / x;
+          id(${meter_id}_ppl_number).publish_state(id(${meter_id}_pulses_per_liter));
+          id(${meter_id}_correct_last_draw).publish_state(x);
+          id(${meter_id}_publish_last_draw).execute();
+          global_preferences->sync();
+          ESP_LOGI("water", "${meter_id}: calibrated %u pulses / %.2f L = %.3f pulses/L",
+                   (unsigned) pulses, x, id(${meter_id}_pulses_per_liter));
+
+  # Manual override / view of the stored calibration.
+  - platform: template
+    name: Calibration Pulses Per Liter
+    id: ${meter_id}_ppl_number
+    device_id: ${device_id}
+    entity_category: config
+    icon: mdi:counter
+    mode: box
+    min_value: 0.1
+    max_value: 10000
+    step: 0.01
+    optimistic: false
+    update_interval: never
+    lambda: |-
+      return id(${meter_id}_pulses_per_liter);
+    set_action:
+      - lambda: |-
+          id(${meter_id}_pulses_per_liter) = x;
+          id(${meter_id}_ppl_number).publish_state(x);
+      - script.execute: ${meter_id}_publish_last_draw
+
+sensor:
+  # Interrupt-based: measures the time between pulses, so the rate is
+  # available after a single pulse period and drops to 0 after flow_timeout.
+  - platform: pulse_meter
+    id: ${meter_id}_pulse_meter
+    internal: true
+    pin:
+      number: ${meter_pin}
+      mode:
+        input: true
+        pullup: true
+      inverted: true
+    internal_filter: ${pulse_filter}
+    timeout: ${flow_timeout}
+    total:
+      id: ${meter_id}_raw_pulses
+      internal: true
+      on_raw_value:
+        then:
+          - lambda: |-
+              const uint32_t raw = (uint32_t) x;
+              const uint32_t seen = id(${meter_id}_seen_pulses);
+              // The since-boot counter only grows; smaller means it restarted.
+              const uint32_t delta = raw >= seen ? raw - seen : raw;
+              id(${meter_id}_seen_pulses) = raw;
+              if (delta == 0)
+                return;
+              const uint32_t now = millis();
+              id(${meter_id}_total_liters) += (double) delta / (double) id(${meter_id}_pulses_per_liter);
+              id(${meter_id}_total_pulses) += delta;
+              if (!id(${meter_id}_in_draw)) {
+                id(${meter_id}_in_draw) = true;
+                id(${meter_id}_draw_pulses) = 0;
+                id(${meter_id}_draw_start_ms) = now;
+                id(${meter_id}_correct_last_draw).publish_state(NAN);
+              }
+              id(${meter_id}_draw_pulses) += delta;
+              id(${meter_id}_last_pulse_ms) = now;
+              id(water_meter_last_pulse_ms) = now;
+
+  - platform: template
+    id: ${meter_id}_rate
+    name: Flow Rate
+    device_id: ${device_id}
+    unit_of_measurement: L/min
+    device_class: volume_flow_rate
+    state_class: measurement
+    accuracy_decimals: 2
+    update_interval: ${flow_publish_interval}
+    lambda: |-
+      const float ppm = id(${meter_id}_pulse_meter).state;  // pulses/min
+      if (isnan(ppm) || ppm <= 0.0f)
+        return 0.0f;
+      return ppm / id(${meter_id}_pulses_per_liter);
+    filters:
+      - delta: 0.005
+
+  - platform: template
+    id: ${meter_id}_total
+    name: Total
+    device_id: ${device_id}
+    unit_of_measurement: L
+    device_class: water
+    state_class: total_increasing
+    accuracy_decimals: 2
+    update_interval: 5s
+    lambda: |-
+      return (float) id(${meter_id}_total_liters);
+    filters:
+      - delta: 0.005
+
+  - platform: template
+    id: ${meter_id}_last_draw_volume
+    name: Last Draw Volume
+    device_id: ${device_id}
+    icon: mdi:cup-water
+    unit_of_measurement: L
+    state_class: measurement
+    accuracy_decimals: 2
+    update_interval: never
+
+  - platform: template
+    id: ${meter_id}_last_draw_flow
+    name: Last Draw Average Flow
+    device_id: ${device_id}
+    entity_category: diagnostic
+    unit_of_measurement: L/min
+    device_class: volume_flow_rate
+    state_class: measurement
+    accuracy_decimals: 2
+    update_interval: never
+
+  - platform: template
+    id: ${meter_id}_last_draw_pulses_sensor
+    name: Last Draw Pulses
+    device_id: ${device_id}
+    entity_category: diagnostic
+    icon: mdi:pulse
+    state_class: measurement
+    accuracy_decimals: 0
+    update_interval: never
+
+  - platform: template
+    name: Total Pulses
+    device_id: ${device_id}
+    entity_category: diagnostic
+    icon: mdi:counter
+    state_class: total_increasing
+    accuracy_decimals: 0
+    update_interval: 60s
+    lambda: |-
+      return (float) id(${meter_id}_total_pulses);
+    filters:
+      - delta: 1
+
+api:
+  actions:
+    # Set the persisted total, e.g. to match the utility meter. Lowering it
+    # is seen by Home Assistant as a meter reset.
+    - action: set_${meter_id}_total
+      variables:
+        liters: float
+      then:
+        - lambda: |-
+            id(${meter_id}_total_liters) = liters;
+            id(${meter_id}_total).update();
+            global_preferences->sync();
