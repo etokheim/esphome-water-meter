@@ -45,7 +45,7 @@ logger:
 packages:
   water_meter:
     url: https://github.com/etokheim/esphome-water-meter
-    ref: v1.0.0
+    ref: v1.1.0
     files:
       - path: water-meter-device.yaml          # once per device
       - path: water-meter.yaml                 # once per sensor
@@ -80,6 +80,7 @@ GPIO5 works but is a strapping pin; prefer non-strapping pins for new builds.
 | Correct Last Draw | Enter the real volume of the last draw to calibrate |
 | Calibration Pulses Per Liter | Stored calibration; can be edited directly |
 | Last Draw Average Flow, Last Draw Pulses, Total Pulses | Diagnostics |
+| Ignored Pulses | Isolated pulses rejected as noise (diagnostic) |
 
 Action: `esphome.<device>_set_<meter_id>_total` (`liters`) sets the stored total,
 for example to match a utility meter. Lowering it is seen as a meter reset.
@@ -99,6 +100,13 @@ Turbine sensors under-read at very low flow; calibrate at your typical flow.
 
 - A draw ends after 10 s without pulses. Draws under 5 pulses (drips, noise)
   do not replace the last draw.
+- Noise rejection: a pulse must hold for 5 ms (`internal_filter_mode: PULSE`),
+  and a draw only counts once it reaches 2 pulses. A lone pulse (a spike on the
+  signal wire; a turbine never turns just once) is logged and added to
+  `Ignored Pulses` instead of `Total`. If `Ignored Pulses` keeps climbing,
+  check the wiring: shielded or twisted cable, signal wire away from mains,
+  an external 4.7–10 kΩ pull-up to 3.3 V, and a small capacitor (e.g. 10 nF)
+  from signal to GND at the ESP32.
 - Totals are flushed to flash at the end of each draw, before a deliberate
   reboot, and at least every minute while water runs. A sudden power cut during
   a draw can lose up to a minute of counting.
@@ -109,4 +117,4 @@ Turbine sensors under-read at very low flow; calibrate at your typical flow.
 
 Tunables (`vars` / `defaults` in each file): `flow_timeout`,
 `flow_publish_interval`, `draw_end_timeout_ms`, `min_draw_pulses`,
-`pulse_filter`, `offline_reboot_after_min`, `offline_reboot_idle_min`.
+`pulse_filter`, `min_counted_pulses`, `offline_reboot_after_min`, `offline_reboot_idle_min`.

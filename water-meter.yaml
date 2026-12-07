@@ -20,9 +20,14 @@ defaults:
   draw_end_timeout_ms: "10000"
   # Draws with fewer pulses (noise, a drip) do not replace the last draw.
   min_draw_pulses: "5"
-  # Ignore pulses shorter than this (debounce). Must stay well below half the
-  # pulse period at maximum flow.
-  pulse_filter: "1ms"
+  # Ignore pulses (high or low) shorter than this. Rejects electrical
+  # glitches; a real pulse at 51 pulses/L and 30 L/min lasts ~20 ms. Must stay
+  # well below half the pulse period at maximum flow.
+  pulse_filter: "5ms"
+  # A draw must reach this many pulses before it counts towards the total.
+  # A turbine never turns just once, so a lone pulse is noise (e.g. a spike
+  # picked up by the signal wire); it is logged and counted in Ignored Pulses.
+  min_counted_pulses: "2"
 
 globals:
   # Lifetime volume in litres, persisted. Each batch of pulses is converted
@@ -31,9 +36,14 @@ globals:
     type: double
     restore_value: true
     initial_value: "0.0"
-  # Lifetime raw pulses, persisted (diagnostics / manual recalculation).
+  # Lifetime counted pulses, persisted (diagnostics / manual recalculation).
   - id: ${meter_id}_total_pulses
     type: uint64_t
+    restore_value: true
+    initial_value: "0"
+  # Lifetime pulses rejected as noise (draws below min_counted_pulses), persisted.
+  - id: ${meter_id}_ignored_pulses
+    type: uint32_t
     restore_value: true
     initial_value: "0"
   - id: ${meter_id}_pulses_per_liter
@@ -88,6 +98,7 @@ esphome:
       - lambda: |-
           id(${meter_id}_ppl_number).publish_state(id(${meter_id}_pulses_per_liter));
           id(${meter_id}_total).update();
+          id(${meter_id}_ignored_pulses_sensor).update();
       - script.execute: ${meter_id}_publish_last_draw
 
 interval:
@@ -100,6 +111,15 @@ interval:
           if (millis() - id(${meter_id}_last_pulse_ms) < ${draw_end_timeout_ms})
             return;
           id(${meter_id}_in_draw) = false;
+          if (id(${meter_id}_draw_pulses) < ${min_counted_pulses}) {
+            // Never credited to the total: treat as noise.
+            id(${meter_id}_ignored_pulses) += id(${meter_id}_draw_pulses);
+            id(${meter_id}_ignored_pulses_sensor).update();
+            global_preferences->sync();
+            ESP_LOGW("water", "${meter_id}: ignored %u isolated pulse(s) as noise (%u ignored in total)",
+                     (unsigned) id(${meter_id}_draw_pulses), (unsigned) id(${meter_id}_ignored_pulses));
+            return;
+          }
           id(${meter_id}_total).update();
           global_preferences->sync();  // persist the total now that water has stopped
           if (id(${meter_id}_draw_pulses) < ${min_draw_pulses})
@@ -183,6 +203,9 @@ sensor:
         pullup: true
       inverted: true
     internal_filter: ${pulse_filter}
+    # PULSE: the level must hold for internal_filter, so short spikes are
+    # rejected. (EDGE, the default, counts any rising edge, however short.)
+    internal_filter_mode: PULSE
     timeout: ${flow_timeout}
     total:
       id: ${meter_id}_raw_pulses
@@ -198,15 +221,23 @@ sensor:
               if (delta == 0)
                 return;
               const uint32_t now = millis();
-              id(${meter_id}_total_liters) += (double) delta / (double) id(${meter_id}_pulses_per_liter);
-              id(${meter_id}_total_pulses) += delta;
               if (!id(${meter_id}_in_draw)) {
                 id(${meter_id}_in_draw) = true;
                 id(${meter_id}_draw_pulses) = 0;
                 id(${meter_id}_draw_start_ms) = now;
                 id(${meter_id}_correct_last_draw).publish_state(NAN);
               }
+              const uint32_t before = id(${meter_id}_draw_pulses);
               id(${meter_id}_draw_pulses) += delta;
+              // Hold the first pulses of a draw back until it proves to be real
+              // flow (min_counted_pulses), then credit them all at once.
+              uint32_t credit = 0;
+              if (id(${meter_id}_draw_pulses) >= ${min_counted_pulses})
+                credit = before >= ${min_counted_pulses} ? delta : id(${meter_id}_draw_pulses);
+              if (credit > 0) {
+                id(${meter_id}_total_liters) += (double) credit / (double) id(${meter_id}_pulses_per_liter);
+                id(${meter_id}_total_pulses) += credit;
+              }
               id(${meter_id}_last_pulse_ms) = now;
               id(water_meter_last_pulse_ms) = now;
 
@@ -284,6 +315,18 @@ sensor:
       return (float) id(${meter_id}_total_pulses);
     filters:
       - delta: 1
+
+  - platform: template
+    id: ${meter_id}_ignored_pulses_sensor
+    name: Ignored Pulses
+    device_id: ${device_id}
+    entity_category: diagnostic
+    icon: mdi:pulse
+    state_class: total_increasing
+    accuracy_decimals: 0
+    update_interval: never
+    lambda: |-
+      return (float) id(${meter_id}_ignored_pulses);
 
 api:
   actions:
